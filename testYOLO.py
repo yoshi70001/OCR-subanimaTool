@@ -4,6 +4,7 @@ import os
 import subprocess
 import torch
 import torchaudio
+
 def seconds_to_hmsms(seconds):
     """Convierte segundos a un string H_M_S_MS."""
     if not isinstance(seconds, (int, float)):
@@ -14,14 +15,20 @@ def seconds_to_hmsms(seconds):
     s = int(seconds % 60)
     ms = int((seconds - int(seconds)) * 1000)
     return f"{h}_{m}_{s}_{ms}"
+
 # -------------------------------------------------
 # 0. Parámetros de configuración
 # -------------------------------------------------
-VIDEO_PATH   = r"E:\PROCESO\EXTRACTOR DE SUBS2\[Metroteam] Read or Die TV\[Metroteam] Read or Die TV - 01 [199FF35A].avi"
+VIDEO_PATH   = r"D:\DataSet\videos\Jushin Liger - 01 Sub Ita [x7d9dpt].mp4"
 OUTPUT_DIR   = "frames_con_subtitulos"
 AUDIO_PATH   = "temp_audio.wav"
 SAMPLE_RATE  = 16000          # 16 kHz → el mismo que usas en ffmpeg
-YOLO_MODEL   = "model.pt" # → modelo entrenado para detectar texto en anime
+YOLO_MODEL   = "model.pt"     # → modelo entrenado para detectar texto en anime
+
+# --- MEJORA 1: Parámetro para controlar los FPS a procesar ---
+# Procesa N fotogramas por segundo. Un valor entre 3 y 5 es suficiente
+# para detectar subtítulos sin procesar el video completo.
+PROCESSING_FPS = 5
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -35,6 +42,7 @@ yolo = YOLO(model=YOLO_MODEL)
 # -------------------------------------------------
 # 2. Extraer audio del video (mono, 16 kHz) con ffmpeg
 # -------------------------------------------------
+print("Extrayendo audio del video...")
 ffmpeg_cmd = [
     "ffmpeg",
     "-y",                     # sobrescribe sin preguntar
@@ -52,31 +60,25 @@ cap = cv2.VideoCapture(VIDEO_PATH)
 if not cap.isOpened():
     raise RuntimeError(f"No se pudo abrir el video: {VIDEO_PATH}")
 
-fps = cap.get(cv2.CAP_PROP_FPS) or 30.0   # fallback a 30 fps si falla
+video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0   # fallback a 30 fps si falla
 
 # -------------------------------------------------
 # 4. Cargar modelo Silero VAD
 # -------------------------------------------------
-torch.set_num_threads(os.cpu_count() or 14)
+print("Cargando modelo de Detección de Actividad de Voz (VAD)...")
+torch.set_num_threads(os.cpu_count() or 1)
 vad_model, utils = torch.hub.load(
     repo_or_dir='snakers4/silero-vad',
     model='silero_vad',
     force_reload=False
 )
 
-# Ensure utils is iterable (handle possible dict return)
-if not isinstance(utils, (list, tuple)):
-    utils = list(utils.values()) if hasattr(utils, 'values') else [utils]
-
-(get_speech_timestamps,
- _,
- read_audio,
- VADIterator,
- _) = utils
+(get_speech_timestamps, _, read_audio, VADIterator, _) = utils
 
 # ------------------------------------------------------------------
 # 5. Leer audio y obtener timestamps de voz (en **segundos**)
 # ------------------------------------------------------------------
+print("Detectando segmentos de voz en el audio...")
 wav = read_audio(AUDIO_PATH, sampling_rate=SAMPLE_RATE)   # Tensor 1‑D (float)
 speech_segments = get_speech_timestamps(wav, vad_model, sampling_rate=SAMPLE_RATE)
 
@@ -86,9 +88,7 @@ speech_intervals_sec = [
     for seg in speech_segments
 ]
 
-print("\nSegments (seconds):")
-for i, (s, e) in enumerate(speech_intervals_sec, 1):
-    print(f"  {i:02d}: {s:.3f}s  →  {e:.3f}s")
+print(f"Se encontraron {len(speech_intervals_sec)} segmentos de voz.")
 
 # ------------------------------------------------------------------
 # 6. Helper: ¿el timestamp actual está dentro de algún segmento de voz?
@@ -103,133 +103,126 @@ def is_timestamp_in_speech(ts: float, intervals) -> bool:
             return True
     return False
 
+# --- MEJORA 2: Función de comparación de subtítulos más robusta ---
+def subtitle_sequence_has_changed(prev_areas: set, cur_areas: set, tolerance: float = 0.15) -> bool:
+    """
+    Determina si una secuencia de subtítulos ha cambiado significativamente.
+    Un cambio se define como:
+    1. El número de recuadros de texto (subtítulos) es diferente.
+    2. El área total de los recuadros ha cambiado por encima de una tolerancia.
+    """
+    # Si el número de cajas de texto cambia, es un cambio definitivo.
+    if len(prev_areas) != len(cur_areas):
+        return True
+
+    # Si ambos están vacíos, no hay cambio.
+    if not prev_areas:
+        return False
+
+    # Si el número de cajas es el mismo, comparamos el área total
+    # para ser robustos a pequeñas variaciones de detección.
+    prev_total_area = sum(prev_areas)
+    cur_total_area = sum(cur_areas)
+
+    # Evitar división por cero si el área anterior era 0.
+    if prev_total_area == 0:
+        return cur_total_area > 0
+
+    diff = abs(cur_total_area - prev_total_area) / prev_total_area
+    return diff > tolerance
+
 # -------------------------------------------------
 # 7. Procesar frames del video
 # -------------------------------------------------
 frame_count = 0
 saved_count = 0
 
-# --- Variables para la nueva lógica de guardado ---
 last_detection_areas = set()
 is_in_detection_sequence = False
 sequence_start_time = 0.0
 frame_to_save = None
-# --- Fin de variables ---
 
-def area_change_exceeds_tolerance(prev_areas: set, cur_areas: set, tolerance: float = 0.20) -> bool:
-    """
-    Returns True if the change between the previous and current detection
-    areas is larger than `tolerance` (default 10 %) of the previous
-    representative area.
-    """
-    if not prev_areas:          # No previous detection → treat as changed
-        return True
-    if not cur_areas:           # No current detection → changed
-        return True
+# Intervalo para saltar fotogramas y acelerar el proceso
+frame_skip_interval = max(1, int(video_fps // PROCESSING_FPS))
 
-    prev_max = max(prev_areas)
-    cur_max = max(cur_areas)
-
-    # Compute relative difference
-    diff = abs(cur_max - prev_max) / prev_max
-    return diff > tolerance
-
-print("\n=== INICIO DEL PROCESADO ===")
+print(f"\n=== INICIO DEL PROCESADO (a {PROCESSING_FPS} FPS, 1 de cada {frame_skip_interval} frames) ===")
 while True:
     ret, frame = cap.read()
     if not ret:
         break
-    if frame_count%int(fps/3) != 0:
-        # Timestamp del frame actual (segundos)
-        timestamp = frame_count / fps
 
-        # Sólo procesamos frames que estén dentro de un segmento de voz
-        if not is_timestamp_in_speech(timestamp, speech_intervals_sec):
-            frame_count += 1
-            continue
+    # --- LÓGICA DE MUESTREO DE FRAMES (MEJORA 1) ---
+    # Si no es el turno de este fotograma, lo saltamos.
+    if frame_count % frame_skip_interval != 0:
+        frame_count += 1
+        continue
+    
+    timestamp = frame_count / video_fps
 
-        # YOLO espera RGB
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    # Sólo procesamos frames que estén dentro de un segmento de voz
+    if not is_timestamp_in_speech(timestamp, speech_intervals_sec):
+        frame_count += 1
+        continue
 
-        # Inferencia YOLO (el método `predict` acepta np.ndarray)
-        results = yolo.predict(
-            rgb_frame,
-            imgsz=640,
-            conf=0.4,
-            iou=0.45,
-            verbose=False               # evita prints innecesarios
-        )
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    results = yolo.predict(rgb_frame, imgsz=640, conf=0.4, iou=0.45, verbose=False)
 
-        boxes = results[0].boxes
-        if boxes is None or len(boxes) == 0:
-            frame_count += 1
-            continue
-
-        text_detected = False
-
-        # Dibujar bounding‑boxes
+    boxes = results[0].boxes or []
+    text_detected = boxes is not None and len(boxes) > 0 and any(int(b.cls[0].item()) == 0 for b in boxes)
+    
+    current_detection_areas = set()
+    if text_detected:
         for box in boxes:
-            # Cada atributo es un tensor de una única fila → *[0]*
-            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-            conf = box.conf[0].item()
-            cls = int(box.cls[0].item())
+            if int(box.cls[0].item()) == 0:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                area = (x2 - x1) * (y2 - y1)
+                current_detection_areas.add(area)
 
-            # Asumimos que la clase 0 corresponde a “texto”
-            if cls == 0:
-                text_detected = True
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                label = f"Text: {conf:.2f}"
-                cv2.putText(frame, label, (x1, y1 - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+    # --- LÓGICA DE GUARDADO MEJORADA (MEJORA 2) ---
+    # Comprobar si la secuencia de subtítulos ha cambiado significativamente.
+    detection_has_changed = subtitle_sequence_has_changed(last_detection_areas, current_detection_areas)
 
-        # --- Nueva lógica de guardado por secuencias ---
-        current_detection_areas = set()
-        if text_detected:
-            for box in boxes:
-                if int(box.cls[0].item()) == 0:
-                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                    # Usamos un área redondeada para evitar pequeñas fluctuaciones
-                    area = round(((x2 - x1) * (y2 - y1)) / 100) * 100
-                    current_detection_areas.add(area)
+    if is_in_detection_sequence and detection_has_changed:
+        # La secuencia anterior ha terminado, la guardamos.
+        end_time = (frame_count - 1) / video_fps
+        if frame_to_save is not None:
+            out_path = os.path.join(
+                OUTPUT_DIR,
+                f"frame_{seconds_to_hmsms(sequence_start_time)}_{seconds_to_hmsms(end_time)}.jpg"
+            )
+            cv2.imwrite(out_path, frame_to_save)
+            saved_count += 1
+        is_in_detection_sequence = False
+        frame_to_save = None
 
-        # Comprobar si la detección ha cambiado o ha terminado
-        detection_has_changed = current_detection_areas != last_detection_areas
+    # Iniciar una nueva secuencia si hay detecciones y no estábamos en una.
+    if not is_in_detection_sequence and text_detected:
+        is_in_detection_sequence = True
+        sequence_start_time = timestamp
+        
+        # Opcional: Dibujar bounding-boxes solo en la imagen guardada
+        frame_with_boxes = frame.copy()
+        for box in boxes:
+            if int(box.cls[0].item()) == 0:
+                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                 cv2.rectangle(frame_with_boxes, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        frame_to_save = frame_with_boxes
 
-        if is_in_detection_sequence and detection_has_changed:
-            # La secuencia anterior ha terminado, la guardamos
-            end_time = (frame_count - 1) / fps
-            if frame_to_save is not None:
-                out_path = os.path.join(
-                    OUTPUT_DIR,
-                    f"frame_{seconds_to_hmsms(sequence_start_time)}_{seconds_to_hmsms(end_time)}.jpg"
-                )
-                cv2.imwrite(out_path, frame_to_save)
-                saved_count += 1
-            is_in_detection_sequence = False
-            frame_to_save = None
-
-        # Iniciar una nueva secuencia si hay detecciones ahora
-        if not is_in_detection_sequence and text_detected:
-            is_in_detection_sequence = True
-            sequence_start_time = timestamp
-            frame_to_save = frame.copy() # Guardamos una copia del primer frame
-
-        # Actualizar el estado para el siguiente ciclo
-        last_detection_areas = current_detection_areas
-        # --- Fin de la nueva lógica ---
-
+    # Actualizar el estado para el siguiente ciclo.
+    last_detection_areas = current_detection_areas
+    
     frame_count += 1
 
-        # Progreso cada 100 frames
-    if frame_count % 100 == 0:
-        print(f"→ {frame_count} frames procesados | {saved_count} guardados")
+    # Progreso cada 100 frames procesados (no leídos)
+    if (frame_count // frame_skip_interval) % 100 == 0:
+        print(f"→ {frame_count} frames leídos | {saved_count} imágenes guardadas")
 
 # -------------------------------------------------
 # 8. Cierre y limpieza
 # -------------------------------------------------
-# Guardar la última secuencia si el video termina durante una
+# Guardar la última secuencia si el video termina durante una.
 if is_in_detection_sequence and frame_to_save is not None:
-    end_time = (frame_count - 1) / fps
+    end_time = (frame_count - 1) / video_fps
     out_path = os.path.join(
         OUTPUT_DIR,
         f"frame_{seconds_to_hmsms(sequence_start_time)}_{seconds_to_hmsms(end_time)}.jpg"
@@ -239,11 +232,12 @@ if is_in_detection_sequence and frame_to_save is not None:
 
 cap.release()
 print("\n=== PROCESADO FINALIZADO ===")
-print(f"Frames totales leídos : {frame_count}")
+print(f"Frames totales leídos    : {frame_count}")
 print(f"Frames con texto guardados : {saved_count}")
 
 # (Opcional) borrar audio temporal
 try:
     os.remove(AUDIO_PATH)
-except OSError:
-    pass
+    print("Audio temporal eliminado.")
+except OSError as e:
+    print(f"No se pudo eliminar el audio temporal: {e}")
