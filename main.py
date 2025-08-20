@@ -8,18 +8,23 @@ import time
 import multiprocessing
 import bisect
 from ultralytics import YOLO
+import glob
+from pathlib import Path
 
 # -------------------------------------------------
 # 0. Parámetros de configuración
 # -------------------------------------------------
-VIDEO_PATH   = r"E:\TORRENTS\[Ancient Legend Fansubs] Jikuu Tantei Genshi-kun\[Ancient Legend Fansubs] Jikuu Tantei Genshi-kun 014 - The Visiting Lady is T.P. Lady [C308CF7E].avi"
-OUTPUT_DIR   = "RGBImages"
+VIDEO_FOLDER = r"./videos"  # Carpeta que contiene los videos a procesar
+OUTPUT_BASE_DIR = "./videoProcesados"  # Carpeta base para todos los resultados
 AUDIO_PATH   = "temp_audio.wav"
 SAMPLE_RATE  = 16000
 YOLO_MODEL   = "model_nano.pt"
 PROCESSING_FPS = 5
 BATCH_SIZE = 16
 DISABLE_VAD = True
+
+# Formatos de video soportados
+VIDEO_EXTENSIONS = ['.avi', '.mp4', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v']
 
 def seconds_to_hmsms(seconds):
     """Convierte segundos a un string HH_MM_SS_MSS."""
@@ -61,7 +66,7 @@ def subtitle_sequence_has_changed(prev_areas: set, cur_areas: set, tolerance: fl
     diff = abs(cur_total_area - prev_total_area) / prev_total_area
     return diff > tolerance
 
-def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time, video_fps):
+def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time, video_fps, output_dir):
     """
     Procesa un lote de frames con YOLO y aplica la lógica de guardado.
     """
@@ -77,7 +82,7 @@ def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence,
 
         boxes = results.boxes or []
         text_detected = any(int(b.cls[0].item()) == 0 for b in boxes)
-        
+
         current_detection_areas = set()
         if text_detected:
             for box in boxes:
@@ -92,7 +97,7 @@ def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence,
             end_time = timestamp - (1 / video_fps) # El final fue el frame *anterior*
             if frame_to_save is not None:
                 out_path = os.path.join(
-                    OUTPUT_DIR,
+                    output_dir,
                     f"{seconds_to_hmsms(sequence_start_time)}__{seconds_to_hmsms(end_time)}.jpg"
                 )
                 cv2.imwrite(out_path, frame_to_save)
@@ -103,7 +108,7 @@ def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence,
         if not is_in_detection_sequence and text_detected:
             is_in_detection_sequence = True
             sequence_start_time = timestamp
-            
+
             frame_with_boxes = original_frame.copy()
             # for box in boxes:
             #     if int(box.cls[0].item()) == 0:
@@ -112,35 +117,56 @@ def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence,
             frame_to_save = frame_with_boxes
 
         last_detection_areas = current_detection_areas
-    
+
     return saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time
 
-def main():
-    """Función principal que orquesta todo el proceso."""
-   
+def get_video_files(folder_path):
+    """Obtiene todos los archivos de video en la carpeta especificada."""
+    video_files = []
+    for ext in VIDEO_EXTENSIONS:
+        pattern = os.path.join(folder_path, f"**/*{ext}")
+        video_files.extend(glob.glob(pattern, recursive=True))
+        # También buscar en la carpeta raíz
+        pattern = os.path.join(folder_path, f"*{ext}")
+        video_files.extend(glob.glob(pattern))
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    
+    # Remover duplicados y ordenar
+    video_files = list(set(video_files))
+    video_files.sort()
+    return video_files
+
+def process_single_video(video_path, yolo, output_base_dir):
+    """Procesa un solo video y guarda los resultados en su carpeta correspondiente."""
+    video_name = Path(video_path).stem
+    video_output_dir = os.path.join(output_base_dir, video_name)
+    rgb_output_dir = os.path.join(video_output_dir, "RGBImages")
+
+    os.makedirs(rgb_output_dir, exist_ok=True)
+
+    print(f"\n=== PROCESANDO VIDEO: {video_name} ===")
+    print(f"Ruta: {video_path}")
+    print(f"Carpeta de salida: {video_output_dir}")
+
     start_time = time.time()
-    
+
+    # Iniciar extracción de audio
     audio_process = multiprocessing.Process(
         target=extract_audio_task,
-        args=(VIDEO_PATH, AUDIO_PATH, SAMPLE_RATE)
+        args=(video_path, AUDIO_PATH, SAMPLE_RATE)
     )
     audio_process.start()
 
-    print("Cargando modelo YOLO...")
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    # device = 'cpu'
-    print(f"Usando dispositivo: {device.upper()}")
-    yolo = YOLO(model=YOLO_MODEL)
-    yolo.to(device)
-
-    cap = cv2.VideoCapture(VIDEO_PATH)
+    cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        raise RuntimeError(f"No se pudo abrir el video: {VIDEO_PATH}")
+        print(f"ERROR: No se pudo abrir el video: {video_path}")
+        return 0, 0.0
+
     video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    print(f"FPS del video: {video_fps}")
+    print(f"Frames totales: {total_frames}")
+
     speech_starts, speech_ends = np.array([]), np.array([])
     if not DISABLE_VAD:
         print("Cargando modelo de Detección de Actividad de Voz (VAD)...")
@@ -152,14 +178,14 @@ def main():
         )
         (get_speech_timestamps, _, read_audio, _, _) = utils
         audio_process.join()
-        
+
         print("Detectando segmentos de voz en el audio...")
         wav = read_audio(AUDIO_PATH, sampling_rate=SAMPLE_RATE)
         speech_segments = get_speech_timestamps(wav, vad_model, sampling_rate=SAMPLE_RATE)
-        
+
         if speech_segments:
             speech_intervals_sec = sorted(
-                [(seg["start"] / SAMPLE_RATE, seg["end"] / SAMPLE_RATE) for seg in speech_segments],
+                [(float(seg["start"]) / SAMPLE_RATE, float(seg["end"]) / SAMPLE_RATE) for seg in speech_segments],
                 key=lambda x: x[0]
             )
             speech_starts = np.array([s[0] for s in speech_intervals_sec])
@@ -174,7 +200,7 @@ def main():
     is_in_detection_sequence = False
     sequence_start_time = 0.0
     frame_to_save = None
-    
+
     frames_to_process = []
     frame_metadata = []
 
@@ -184,12 +210,12 @@ def main():
     while True:
         ret, frame = cap.read()
         if not ret:
-            # CORRECCIÓN: Procesar el último lote que queda antes de salir
+            # Procesar el último lote que queda antes de salir
             if frames_to_process:
                 saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time = process_batch(
                     yolo, frames_to_process, frame_metadata,
                     saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time,
-                    video_fps
+                    video_fps, rgb_output_dir
                 )
             break
 
@@ -198,7 +224,6 @@ def main():
         if frame_count % frame_skip_interval == 0:
             if DISABLE_VAD or is_timestamp_in_speech_optimized(current_timestamp, speech_starts, speech_ends):
                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                # rgb_frame = cv2.bilateralFilter(rgb_frame, 9, 75, 75)
                 frames_to_process.append(rgb_frame)
                 frame_metadata.append({
                     "timestamp": current_timestamp,
@@ -209,22 +234,21 @@ def main():
             saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time = process_batch(
                 yolo, frames_to_process, frame_metadata,
                 saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time,
-                video_fps
+                video_fps, rgb_output_dir
             )
             frames_to_process, frame_metadata = [], []
-            
+
         frame_count += 1
-        
+
         if (frame_count // frame_skip_interval) % 100 == 0 and frame_count > 0:
             processed_frames_approx = (frame_count // frame_skip_interval)
             if processed_frames_approx > 0 and processed_frames_approx % 100 == 0:
                  print(f"→ {frame_count} frames leídos | {saved_count} imágenes guardadas")
 
-
     if is_in_detection_sequence and frame_to_save is not None:
         end_time = (frame_count - 1) / video_fps
         out_path = os.path.join(
-            OUTPUT_DIR,
+            rgb_output_dir,
             f"{seconds_to_hmsms(sequence_start_time)}__{seconds_to_hmsms(end_time)}.jpg"
         )
         cv2.imwrite(out_path, frame_to_save)
@@ -232,7 +256,8 @@ def main():
 
     cap.release()
     total_time = time.time() - start_time
-    print("\n=== PROCESADO FINALIZADO ===")
+
+    print(f"\n=== PROCESADO FINALIZADO PARA {video_name} ===")
     print(f"Tiempo total de ejecución: {total_time:.2f} segundos")
     print(f"Frames totales leídos    : {frame_count}")
     print(f"Frames con texto guardados : {saved_count}")
@@ -243,6 +268,115 @@ def main():
             print("Audio temporal eliminado.")
     except OSError as e:
         print(f"No se pudo eliminar el audio temporal: {e}")
+
+    return saved_count, total_time
+
+def run_ocr_on_video_folder(video_folder_path):
+    """Ejecuta googleDocsOCR.exe en la carpeta del video procesado."""
+    print(f"\n=== EJECUTANDO OCR en {video_folder_path} ===")
+
+    try:
+        # Ejecutar googleDocsOCR.exe en el contexto de la carpeta del video
+        ocr_process = subprocess.run(
+            ["googleDocsOCR.exe"],
+            cwd=video_folder_path,
+            capture_output=True,
+            text=True,
+            timeout=300  # 5 minutos timeout
+        )
+
+        if ocr_process.returncode == 0:
+            print(f"OCR completado exitosamente para {video_folder_path}")
+            if ocr_process.stdout:
+                print(f"Output OCR: {ocr_process.stdout}")
+        else:
+            print(f"Error en OCR para {video_folder_path}")
+            if ocr_process.stderr:
+                print(f"Error Output: {ocr_process.stderr}")
+
+    except subprocess.TimeoutExpired:
+        print(f"Timeout en OCR para {video_folder_path}")
+    except FileNotFoundError:
+        print(f"ERROR: googleDocsOCR.exe no encontrado")
+    except Exception as e:
+        print(f"Error ejecutando OCR: {e}")
+
+def main():
+    """Función principal que orquesta el procesamiento de múltiples videos."""
+    print("=== SISTEMA DE PROCESAMIENTO BATCH DE VIDEOS ===")
+    print(f"Carpeta de videos: {VIDEO_FOLDER}")
+    print(f"Carpeta base de salida: {OUTPUT_BASE_DIR}")
+
+    # Crear carpeta base de salida
+    os.makedirs(VIDEO_FOLDER, exist_ok=True)
+    os.makedirs(OUTPUT_BASE_DIR, exist_ok=True)
+
+    # Obtener todos los archivos de video
+    video_files = get_video_files(VIDEO_FOLDER)
+    if not video_files:
+        print(f"No se encontraron archivos de video en {VIDEO_FOLDER}")
+        print(f"Formatos soportados: {', '.join(VIDEO_EXTENSIONS)}")
+        return
+
+    print(f"Se encontraron {len(video_files)} archivos de video:")
+    for i, video_file in enumerate(video_files, 1):
+        print(f"  {i}. {os.path.basename(video_file)}")
+
+    # Cargar modelo YOLO una vez
+    print("\nCargando modelo YOLO...")
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print(f"Usando dispositivo: {device.upper()}")
+    yolo = YOLO(model=YOLO_MODEL)
+    yolo.to(device)
+
+    # Procesar cada video
+    total_videos_processed = 0
+    total_images_saved = 0
+    total_time = 0
+
+    for i, video_file in enumerate(video_files, 1):
+        print(f"\n" + "="*60)
+        print(f"PROCESANDO VIDEO {i}/{len(video_files)}")
+        print("="*60)
+
+        try:
+            # Procesar video
+            saved_count, video_time = process_single_video(video_file, yolo, OUTPUT_BASE_DIR)
+
+            if saved_count > 0:
+                total_videos_processed += 1
+                total_images_saved += saved_count
+                total_time += video_time
+
+                # Obtener la carpeta del video procesado
+                video_name = Path(video_file).stem
+                video_folder_path = os.path.join(OUTPUT_BASE_DIR, video_name)
+
+                # Ejecutar OCR
+                run_ocr_on_video_folder(video_folder_path)
+            else:
+                print(f"Video {video_name} no generó imágenes (posiblemente no tiene texto detectable)")
+
+        except Exception as e:
+            video_name = Path(video_file).stem
+            print(f"ERROR procesando {video_name}: {e}")
+            continue
+
+    # Resumen final
+    print("\n" + "="*60)
+    print("RESUMEN FINAL DEL PROCESAMIENTO BATCH")
+    print("="*60)
+    print(f"Videos procesados: {total_videos_processed}/{len(video_files)}")
+    print(f"Imágenes totales guardadas: {total_images_saved}")
+    print(f"Tiempo total de procesamiento: {total_time:.2f} segundos")
+
+    if total_videos_processed > 0:
+        avg_time_per_video = total_time / total_videos_processed
+        avg_images_per_video = total_images_saved / total_videos_processed
+        print(f"Tiempo promedio por video: {avg_time_per_video:.2f} segundos")
+        print(f"Imágenes promedio por video: {avg_images_per_video:.1f}")
+
+    print("¡Procesamiento batch completado!")
 
 if __name__ == '__main__':
     # Necesario para que multiprocessing funcione correctamente en Windows
