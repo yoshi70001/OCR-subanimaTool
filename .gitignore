@@ -8,3 +8,6 @@ googleDocsOCR.exe
 model_large.pt
 model_nano.pt
 model_openvino
+ProcessedVideos
+videoProcesados
+videos
