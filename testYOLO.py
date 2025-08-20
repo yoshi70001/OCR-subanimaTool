@@ -30,6 +30,9 @@ YOLO_MODEL   = "model.pt"     # → modelo entrenado para detectar texto en anim
 # para detectar subtítulos sin procesar el video completo.
 PROCESSING_FPS = 5
 
+# Parámetro para desactivar VAD (Voice Activity Detection)
+DISABLE_VAD = True
+
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # -------------------------------------------------
@@ -159,13 +162,13 @@ while True:
     
     timestamp = frame_count / video_fps
 
-    # Sólo procesamos frames que estén dentro de un segmento de voz
-    if not is_timestamp_in_speech(timestamp, speech_intervals_sec):
+    # Sólo procesamos frames que estén dentro de un segmento de voz, a menos que VAD esté desactivado
+    if not DISABLE_VAD and not is_timestamp_in_speech(timestamp, speech_intervals_sec):
         frame_count += 1
         continue
 
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    results = yolo.predict(rgb_frame, imgsz=640, conf=0.4, iou=0.45, verbose=False)
+    results = yolo.predict(rgb_frame, imgsz=640, conf=0.25, iou=0.45, verbose=False)
 
     boxes = results[0].boxes or []
     text_detected = boxes is not None and len(boxes) > 0 and any(int(b.cls[0].item()) == 0 for b in boxes)
