@@ -1,3 +1,10 @@
-model (1).pt
-model.pt
 .vscode/settings.json
+temp_audio.wav
+RGBImages
+TXTImages
+token.json
+credentials.json
+googleDocsOCR.exe
+model_large.pt
+model_nano.pt
+model_openvino
