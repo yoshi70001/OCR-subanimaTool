@@ -13,6 +13,8 @@ import json
 from PIL import Image
 import google.generativeai as genai
 from dotenv import load_dotenv
+import requests
+import base64
 
 # -------------------------------------------------
 # 0. Parámetros de configuración
@@ -34,8 +36,8 @@ DISABLE_VAD = True
 #   'full'   -> guarda la imagen completa (valor por defecto)
 REGION_OPTION = 'bottom'
 
-# Selector de motor de OCR: 'gemini' o 'google_docs'
-OCR_ENGINE = 'gemini'
+# Selector de motor de OCR: 'gemini', 'google_docs' u 'ollama'
+OCR_ENGINE = 'ollama'
 
 # Formatos de video soportados
 VIDEO_EXTENSIONS = ['.avi', '.mp4', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v']
@@ -469,6 +471,100 @@ Output format: Plain text only.
     end_time = time.time()
     print(f"Proceso de OCR con Gemini finalizado en {end_time - start_time:.2f} segundos.")
 
+def run_ollama_ocr(image_folder_path, video_name):
+    """
+    Ejecuta OCR en todas las imágenes de una carpeta usando un servidor local de Ollama
+    y guarda los resultados en un archivo JSON.
+    """
+    print(f"\n=== EJECUTANDO OCR CON OLLAMA en {image_folder_path} ===")
+
+    image_files = sorted(os.scandir(image_folder_path), key=lambda e: e.name) if os.path.isdir(image_folder_path) else []
+    if not image_files:
+        print("No se encontraron imágenes .jpg para procesar.")
+        return
+
+    print(f"Se encontraron {len(image_files)} imágenes para procesar con OCR.")
+
+    ocr_results = []
+    start_time = time.time()
+
+    for image_path in image_files:
+        try:
+            print(f"Procesando: {os.path.basename(image_path.path)}", end="", flush=True)
+
+            with open(image_path.path, 'rb') as img_file:
+                img_data = img_file.read()
+            img_base64 = base64.b64encode(img_data).decode('utf-8')
+
+            payload = {
+                "model": "qwen2.5vl:3b",
+                "prompt": """System Role: You are an expert OCR (Optical Character Recognition) assistant specialized in accurately extracting text from images.
+
+Task: When I provide an image, detect and extract only the visible text content from the image.
+
+Instructions:
+
+Output only the extracted text — no explanations, metadata, formatting, or extra commentary.
+
+Preserve the original line breaks and text order as closely as possible.
+
+If no text is detected in the image, return nothing (no message, no placeholder).
+
+Output format: Plain text only.""",
+                "images": [img_base64]
+            }
+
+            response = requests.post(
+                "http://localhost:11434/api/generate",
+                headers={"Content-Type": "application/json"},
+                data=json.dumps(payload),
+                stream=True
+            )
+            response.raise_for_status()
+
+            text_result = ""
+            for line in response.iter_lines():
+                if line:
+                    data = json.loads(line.decode("utf-8"))
+                    if "response" in data:
+                        text_result += data["response"]
+            
+            text_result = text_result.strip()
+            print(f" -> Texto encontrado: '{text_result[:30]}...'")
+
+            ocr_results.append({
+                "image_file": os.path.basename(image_path.path),
+                "text": text_result
+            })
+
+        except requests.exceptions.RequestException as e:
+            print(f" -> ERROR de conexión: {e}")
+            print("Asegúrate de que el servidor de Ollama esté en ejecución en http://localhost:11434")
+            break # Detener el proceso si no se puede conectar
+        except Exception as e:
+            print(f" -> ERROR: {e}")
+            ocr_results.append({
+                "image_file": os.path.basename(image_path.path),
+                "text": f"ERROR: {str(e)}"
+            })
+
+    output_data = {
+        "video_name": video_name,
+        "results": ocr_results
+    }
+
+    json_output_path = os.path.join(os.path.dirname(image_folder_path), f"ocr_results_{video_name}.json")
+    try:
+        with open(json_output_path, 'w', encoding='utf-8') as f:
+            json.dump(output_data, f, ensure_ascii=False, indent=4)
+        print(f"\nResultados de OCR guardados en: {json_output_path}")
+        convert_json_to_srt(json_output_path, video_name)
+    except Exception as e:
+        print(f"Error al guardar el archivo JSON: {e}")
+
+    end_time = time.time()
+    print(f"Proceso de OCR con Ollama finalizado en {end_time - start_time:.2f} segundos.")
+
 
 def run_ocr_on_video_folder(video_folder_path):
     """Ejecuta googleDocsOCR.exe en la carpeta del video procesado."""
@@ -560,6 +656,8 @@ def main():
                 # Ejecutar el motor de OCR seleccionado
                 if OCR_ENGINE == 'gemini':
                     run_gemini_ocr(rgb_output_dir, video_name)
+                elif OCR_ENGINE == 'ollama':
+                    run_ollama_ocr(rgb_output_dir, video_name)
                 elif OCR_ENGINE == 'google_docs':
                     run_ocr_on_video_folder(video_folder_path)
                 else:
