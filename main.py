@@ -1,12 +1,11 @@
+from shutil import copyfile
 import cv2
 import numpy as np
 import os
 import subprocess
 import torch
-import torchaudio
 import time
 import multiprocessing
-import bisect
 from ultralytics import YOLO
 import glob
 from pathlib import Path
@@ -23,6 +22,14 @@ PROCESSING_FPS = 5
 BATCH_SIZE = 16
 DISABLE_VAD = True
 
+# Region option: 'top', 'bottom', 'both', 'full'
+# Selecciona la zona de la imagen que se guardará:
+#   'top'    -> solo el tercio superior
+#   'bottom' -> solo el tercio inferior
+#   'both'   -> combina el tercio superior e inferior (vertical)
+#   'full'   -> guarda la imagen completa (valor por defecto)
+REGION_OPTION = 'bottom'
+
 # Formatos de video soportados
 VIDEO_EXTENSIONS = ['.avi', '.mp4', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v']
 
@@ -36,6 +43,23 @@ def seconds_to_hmsms(seconds):
     ms = int((seconds - int(seconds)) * 1000)
     return f"{h:02d}_{m:02d}_{s:02d}_{ms:03d}"
 
+def apply_region_mask(frame):
+    """Aplica una máscara a la imagen para solo mostrar la región seleccionada, el resto en negro."""
+    h, w = frame.shape[:2]
+    masked_frame = np.zeros_like(frame)
+    
+    if REGION_OPTION == 'top':
+        masked_frame[0:h//3, :] = frame[0:h//3, :]
+    elif REGION_OPTION == 'bottom':
+        masked_frame[2*h//3:, :] = frame[2*h//3:, :]
+    elif REGION_OPTION == 'both':
+        masked_frame[0:h//3, :] = frame[0:h//3, :]
+        masked_frame[2*h//3:, :] = frame[2*h//3:, :]
+    else:  # 'full' or any other value
+        masked_frame = frame
+        
+    return masked_frame
+
 def extract_audio_task(video_path, audio_path, sample_rate):
     """Función para ejecutar ffmpeg en un proceso separado."""
     print("Iniciando extracción de audio en segundo plano...")
@@ -48,8 +72,8 @@ def extract_audio_task(video_path, audio_path, sample_rate):
 
 def is_timestamp_in_speech_optimized(ts: float, starts: np.ndarray, ends: np.ndarray) -> bool:
     """Usa búsqueda binaria para verificar si el timestamp está en un intervalo de voz."""
-    idx = bisect.bisect_right(starts, ts) - 1
-    if idx >= 0 and ts <= ends[idx]:
+    idx = np.searchsorted(starts, ts, side='right') - 1
+    if idx >= 0 and ts <= np.take(ends, idx):
         return True
     return False
 
@@ -73,7 +97,7 @@ def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence,
     if not frames:
         return saved_count, is_in_detection_sequence, last_detection_areas, frame_to_save, sequence_start_time
 
-    results_batch = yolo.predict(frames, imgsz=640, conf=0.25, iou=0.45, verbose=False)
+    results_batch = list(yolo.predict(frames, imgsz=640, conf=0.25, iou=0.45, verbose=False))
 
     for i, results in enumerate(results_batch):
         meta = metadata[i]
@@ -96,11 +120,24 @@ def process_batch(yolo, frames, metadata, saved_count, is_in_detection_sequence,
         if is_in_detection_sequence and detection_has_changed:
             end_time = timestamp - (1 / video_fps) # El final fue el frame *anterior*
             if frame_to_save is not None:
+                # Apply region cropping before saving
+                h, w = frame_to_save.shape[:2]
+                if REGION_OPTION == 'top':
+                    cropped = frame_to_save[0:h//3, :]
+                elif REGION_OPTION == 'bottom':
+                    cropped = frame_to_save[2*h//3:, :]
+                elif REGION_OPTION == 'both':
+                    top = frame_to_save[0:h//3, :]
+                    bottom = frame_to_save[2*h//3:, :]
+                    cropped = np.concatenate((top, bottom), axis=0)
+                else:  # 'full' or any other value
+                    cropped = frame_to_save
+
                 out_path = os.path.join(
                     output_dir,
                     f"{seconds_to_hmsms(sequence_start_time)}__{seconds_to_hmsms(end_time)}.jpg"
                 )
-                cv2.imwrite(out_path, frame_to_save)
+                cv2.imwrite(out_path, cropped)
                 saved_count += 1
             is_in_detection_sequence = False
             frame_to_save = None
@@ -223,7 +260,8 @@ def process_single_video(video_path, yolo, output_base_dir):
 
         if frame_count % frame_skip_interval == 0:
             if DISABLE_VAD or is_timestamp_in_speech_optimized(current_timestamp, speech_starts, speech_ends):
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                masked_frame = apply_region_mask(frame)
+                rgb_frame = cv2.cvtColor(masked_frame, cv2.COLOR_BGR2RGB)
                 frames_to_process.append(rgb_frame)
                 frame_metadata.append({
                     "timestamp": current_timestamp,
@@ -240,18 +278,32 @@ def process_single_video(video_path, yolo, output_base_dir):
 
         frame_count += 1
 
-        if (frame_count // frame_skip_interval) % 100 == 0 and frame_count > 0:
-            processed_frames_approx = (frame_count // frame_skip_interval)
+        if int(frame_count // frame_skip_interval) % 100 == 0 and frame_count > 0:
+            processed_frames_approx = int(frame_count // frame_skip_interval)
             if processed_frames_approx > 0 and processed_frames_approx % 100 == 0:
                  print(f"→ {frame_count} frames leídos | {saved_count} imágenes guardadas")
 
     if is_in_detection_sequence and frame_to_save is not None:
         end_time = (frame_count - 1) / video_fps
+
+        # Apply region cropping before saving
+        h, w = frame_to_save.shape[:2]
+        if REGION_OPTION == 'top':
+            cropped = frame_to_save[0:h//3, :]
+        elif REGION_OPTION == 'bottom':
+            cropped = frame_to_save[2*h//3:, :]
+        elif REGION_OPTION == 'both':
+            top = frame_to_save[0:h//3, :]
+            bottom = frame_to_save[2*h//3:, :]
+            cropped = np.concatenate((top, bottom), axis=0)
+        else:
+            cropped = frame_to_save
+
         out_path = os.path.join(
             rgb_output_dir,
             f"{seconds_to_hmsms(sequence_start_time)}__{seconds_to_hmsms(end_time)}.jpg"
         )
-        cv2.imwrite(out_path, frame_to_save)
+        cv2.imwrite(out_path, cropped)
         saved_count += 1
 
     cap.release()
@@ -282,13 +334,17 @@ def run_ocr_on_video_folder(video_folder_path):
             cwd=video_folder_path,
             capture_output=True,
             text=True,
-            timeout=300  # 5 minutos timeout
+            timeout=3000  # 5 minutos timeout
         )
 
         if ocr_process.returncode == 0:
             print(f"OCR completado exitosamente para {video_folder_path}")
             if ocr_process.stdout:
                 print(f"Output OCR: {ocr_process.stdout}")
+            copyfile(
+                os.path.join(video_folder_path, "subtitulo.srt"),
+                os.path.join(OUTPUT_BASE_DIR, f"{Path(video_folder_path).name}.srt")
+            )
         else:
             print(f"Error en OCR para {video_folder_path}")
             if ocr_process.stderr:
@@ -343,13 +399,14 @@ def main():
             # Procesar video
             saved_count, video_time = process_single_video(video_file, yolo, OUTPUT_BASE_DIR)
 
+            video_name = Path(video_file).stem
+
             if saved_count > 0:
                 total_videos_processed += 1
                 total_images_saved += saved_count
                 total_time += video_time
 
                 # Obtener la carpeta del video procesado
-                video_name = Path(video_file).stem
                 video_folder_path = os.path.join(OUTPUT_BASE_DIR, video_name)
 
                 # Ejecutar OCR
