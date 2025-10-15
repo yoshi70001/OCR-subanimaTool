@@ -13,3 +13,6 @@ videoProcesados
 videos
 main.build
 main.dist
+__pycache__
+test
+.env
