@@ -9,6 +9,10 @@ import multiprocessing
 from ultralytics import YOLO
 import glob
 from pathlib import Path
+import json
+from PIL import Image
+import google.generativeai as genai
+from dotenv import load_dotenv
 
 # -------------------------------------------------
 # 0. Parámetros de configuración
@@ -29,6 +33,9 @@ DISABLE_VAD = True
 #   'both'   -> combina el tercio superior e inferior (vertical)
 #   'full'   -> guarda la imagen completa (valor por defecto)
 REGION_OPTION = 'bottom'
+
+# Selector de motor de OCR: 'gemini' o 'google_docs'
+OCR_ENGINE = 'gemini'
 
 # Formatos de video soportados
 VIDEO_EXTENSIONS = ['.avi', '.mp4', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v']
@@ -196,7 +203,7 @@ def process_single_video(video_path, yolo, output_base_dir):
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         print(f"ERROR: No se pudo abrir el video: {video_path}")
-        return 0, 0.0
+        return 0, 0.0, ""
 
     video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -212,7 +219,7 @@ def process_single_video(video_path, yolo, output_base_dir):
             repo_or_dir='snakers4/silero-vad',
             model='silero_vad',
             force_reload=False
-        )
+        ) # type: ignore
         (get_speech_timestamps, _, read_audio, _, _) = utils
         audio_process.join()
 
@@ -321,7 +328,147 @@ def process_single_video(video_path, yolo, output_base_dir):
     except OSError as e:
         print(f"No se pudo eliminar el audio temporal: {e}")
 
-    return saved_count, total_time
+    return saved_count, total_time, rgb_output_dir
+
+def hmsms_to_srt_time(hmsms_string):
+    """Convierte un string de tiempo HH_MM_SS_MSS a formato SRT HH:MM:SS,mmm."""
+    parts = hmsms_string.split('_')
+    return f"{parts[0]}:{parts[1]}:{parts[2]},{parts[3]}"
+
+def convert_json_to_srt(json_path, video_name):
+    """Convierte el archivo JSON de resultados de OCR a un archivo SRT."""
+    print(f"\nConvirtiendo {os.path.basename(json_path)} a formato SRT...")
+    try:
+        with open(json_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError) as e:
+        print(f"Error al leer el archivo JSON: {e}")
+        return
+
+    srt_content = []
+    for i, result in enumerate(data.get("results", []), 1):
+        text = result.get("text", "").strip()
+        if not text:
+            continue
+
+        image_file = result.get("image_file", "").replace(".jpg", "")
+        time_parts = image_file.split('__')
+        if len(time_parts) != 2:
+            continue
+
+        start_time_str = hmsms_to_srt_time(time_parts[0])
+        end_time_str = hmsms_to_srt_time(time_parts[1])
+
+        srt_content.append(str(i))
+        srt_content.append(f"{start_time_str} --> {end_time_str}")
+        srt_content.append(text + "\n")
+
+    if not srt_content:
+        print("No se generó contenido SRT (posiblemente no se encontró texto).")
+        return
+
+    srt_path = os.path.join(OUTPUT_BASE_DIR, f"{video_name}.srt")
+    try:
+        with open(srt_path, 'w', encoding='utf-8') as f:
+            f.write("\n".join(srt_content))
+        print(f"Archivo SRT guardado exitosamente en: {srt_path}")
+    except Exception as e:
+        print(f"Error al guardar el archivo SRT: {e}")
+
+def run_gemini_ocr(image_folder_path, video_name):
+    """
+    Ejecuta OCR en todas las imágenes de una carpeta usando la API de Gemini
+    y guarda los resultados en un archivo JSON.
+    """
+    print(f"\n=== EJECUTANDO OCR CON GEMINI en {image_folder_path} ===")
+
+    # Configurar la API de Gemini
+    try:
+        # La carga de .env se hace en main()
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key or api_key == "TU_API_KEY_AQUI":
+            print("ERROR: La variable de entorno GEMINI_API_KEY no está configurada.")
+            print("Asegúrate de tener un archivo .env con tu clave real en GEMINI_API_KEY.")
+            return
+        genai.configure(api_key=api_key) # type: ignore
+        model = genai.GenerativeModel('gemma-3-27b-it') # type: ignore
+    except Exception as e:
+        print(f"Error al configurar la API de Gemini: {e}")
+        return
+
+    image_files = sorted(os.scandir(image_folder_path), key=lambda e: e.name) if os.path.isdir(image_folder_path) else []
+    if not image_files:
+        print("No se encontraron imágenes .jpg para procesar.")
+        return
+
+    print(f"Se encontraron {len(image_files)} imágenes para procesar con OCR.")
+
+    ocr_results = []
+    request_count = 0
+    start_time = time.time()
+
+    for image_path in image_files:
+        # Control de tasa de peticiones (30 por minuto -> 1 cada 2 segundos)
+        if request_count > 0:
+            time.sleep(2)
+
+        try:
+            print(f"Procesando: {os.path.basename(image_path)}", end="", flush=True)
+            img = Image.open(image_path)
+            
+            response = model.generate_content(["""
+System Role: You are an expert OCR (Optical Character Recognition) assistant specialized in accurately extracting text from images.
+
+Task: When I provide an image, detect and extract only the visible text content from the image.
+
+Instructions:
+
+Output only the extracted text — no explanations, metadata, formatting, or extra commentary.
+
+Preserve the original line breaks and text order as closely as possible.
+
+If no text is detected in the image, return nothing (no message, no placeholder).
+
+
+Output format: Plain text only.
+""", img], stream=True)
+            response.resolve()
+
+            text_result = response.text.strip() if response.text else ""
+            
+            print(f" -> Texto encontrado: '{text_result[:30]}...'")
+
+            ocr_results.append({
+                "image_file": os.path.basename(image_path),
+                "text": text_result
+            })
+            request_count += 1
+
+        except Exception as e:
+            print(f" -> ERROR: {e}")
+            ocr_results.append({
+                "image_file": os.path.basename(image_path),
+                "text": f"ERROR: {str(e)}"
+            })
+
+    output_data = {
+        "video_name": video_name,
+        "results": ocr_results
+    }
+
+    json_output_path = os.path.join(os.path.dirname(image_folder_path), f"ocr_results_{video_name}.json")
+    try:
+        with open(json_output_path, 'w', encoding='utf-8') as f:
+            json.dump(output_data, f, ensure_ascii=False, indent=4)
+        print(f"\nResultados de OCR guardados en: {json_output_path}")
+        # Ahora, convertir el JSON a SRT
+        convert_json_to_srt(json_output_path, video_name)
+    except Exception as e:
+        print(f"Error al guardar el archivo JSON: {e}")
+
+    end_time = time.time()
+    print(f"Proceso de OCR con Gemini finalizado en {end_time - start_time:.2f} segundos.")
+
 
 def run_ocr_on_video_folder(video_folder_path):
     """Ejecuta googleDocsOCR.exe en la carpeta del video procesado."""
@@ -359,6 +506,7 @@ def run_ocr_on_video_folder(video_folder_path):
 
 def main():
     """Función principal que orquesta el procesamiento de múltiples videos."""
+    load_dotenv()  # Cargar variables de entorno desde .env
     print("=== SISTEMA DE PROCESAMIENTO BATCH DE VIDEOS ===")
     print(f"Carpeta de videos: {VIDEO_FOLDER}")
     print(f"Carpeta base de salida: {OUTPUT_BASE_DIR}")
@@ -397,7 +545,7 @@ def main():
 
         try:
             # Procesar video
-            saved_count, video_time = process_single_video(video_file, yolo, OUTPUT_BASE_DIR)
+            saved_count, video_time, rgb_output_dir = process_single_video(video_file, yolo, OUTPUT_BASE_DIR)
 
             video_name = Path(video_file).stem
 
@@ -409,8 +557,13 @@ def main():
                 # Obtener la carpeta del video procesado
                 video_folder_path = os.path.join(OUTPUT_BASE_DIR, video_name)
 
-                # Ejecutar OCR
-                run_ocr_on_video_folder(video_folder_path)
+                # Ejecutar el motor de OCR seleccionado
+                if OCR_ENGINE == 'gemini':
+                    run_gemini_ocr(rgb_output_dir, video_name)
+                elif OCR_ENGINE == 'google_docs':
+                    run_ocr_on_video_folder(video_folder_path)
+                else:
+                    print(f"ADVERTENCIA: Motor de OCR '{OCR_ENGINE}' no reconocido. Saltando paso de OCR.")
             else:
                 print(f"Video {video_name} no generó imágenes (posiblemente no tiene texto detectable)")
 
