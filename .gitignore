@@ -11,3 +11,5 @@ model_openvino
 ProcessedVideos
 videoProcesados
 videos
+main.build
+main.dist
