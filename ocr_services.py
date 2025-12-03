@@ -131,7 +131,7 @@ def run_ollama_ocr(image_folder_path, video_name):
             img_base64 = base64.b64encode(img_data).decode('utf-8')
 
             payload = {
-                "model": "qwen2.5vl:3b",
+                "model": "qwen3-vl:4b-instruct",
                 "prompt": """System Role: You are an expert OCR (Optical Character Recognition) assistant specialized in accurately extracting text from images.
 
 Task: When I provide an image, detect and extract only the visible text content from the image.
@@ -199,6 +199,99 @@ Output format: Plain text only.""",
     end_time = time.time()
     print(f"Proceso de OCR con Ollama finalizado en {end_time - start_time:.2f} segundos.")
 
+def run_lightonocr_ocr(image_folder_path, video_name):
+    """
+    Ejecuta OCR en todas las imágenes de una carpeta usando LightOnOCR-1B-1025 de Hugging Face
+    y guarda los resultados en un archivo JSON.
+    """
+    print(f"\n=== EJECUTANDO OCR CON LightOnOCR-1B-1025 en {image_folder_path} ===")
+
+    try:
+        from transformers import AutoModel, AutoProcessor
+        import torch
+    except ImportError:
+        print("ERROR: Se requieren las bibliotecas 'transformers' y 'torch'")
+        print("Instala con: pip install transformers torch pillow")
+        return
+
+    image_files = sorted([f for f in os.scandir(image_folder_path) if f.is_file()], key=lambda e: e.name)
+    if not image_files:
+        print("No se encontraron imágenes .jpg para procesar.")
+        return
+
+    print(f"Se encontraron {len(image_files)} imágenes para procesar con OCR.")
+
+    # Cargar el modelo y procesador
+    try:
+        print("Cargando modelo LightOnOCR-1B-1025...")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"Usando dispositivo: {device}")
+        
+        processor = AutoProcessor.from_pretrained("lightonai/LightOnOCR-1B-1025", trust_remote_code=True)
+        model = AutoModel.from_pretrained("lightonai/LightOnOCR-1B-1025", trust_remote_code=True).to(device)
+        model.eval()
+        print("Modelo cargado exitosamente.")
+    except Exception as e:
+        print(f"Error al cargar el modelo LightOnOCR: {e}")
+        print("Asegúrate de tener acceso al modelo en Hugging Face")
+        return
+
+    ocr_results = []
+    start_time = time.time()
+
+    for image_path in image_files:
+        try:
+            print(f"Procesando: {os.path.basename(image_path.path)}", end="", flush=True)
+
+            # Cargar imagen
+            img = Image.open(image_path.path).convert("RGB")
+            
+            # Construir el prompt manualmente
+            prompt = "<|im_start|>system<|im_end|>\n<|im_start|>user\n<|image_pad|><|im_end|>\n<|im_start|>assistant\n"
+
+            # Preprocesar la imagen y el texto por separado
+            image_inputs = processor(images=img, return_tensors="pt").to(device)
+            text_inputs = processor.tokenizer(prompt, return_tensors="pt").to(device)
+            
+            # Combinar las entradas
+            inputs = {**image_inputs, **text_inputs}
+
+            # Generar el texto
+            with torch.no_grad():
+                generated_ids = model.generate(**inputs, max_new_tokens=512)
+                text_result = processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+            
+            print(f" -> Texto encontrado: '{text_result[:30]}...'")
+
+            ocr_results.append({
+                "image_file": os.path.basename(image_path.path),
+                "text": text_result
+            })
+
+        except Exception as e:
+            print(f" -> ERROR: {e}")
+            ocr_results.append({
+                "image_file": os.path.basename(image_path.path),
+                "text": f"ERROR: {str(e)}"
+            })
+
+    output_data = {
+        "video_name": video_name,
+        "results": ocr_results
+    }
+
+    json_output_path = os.path.join(os.path.dirname(image_folder_path), f"ocr_results_{video_name}.json")
+    try:
+        with open(json_output_path, 'w', encoding='utf-8') as f:
+            json.dump(output_data, f, ensure_ascii=False, indent=4)
+        print(f"\nResultados de OCR guardados en: {json_output_path}")
+        # Suponiendo que convert_json_to_srt existe y funciona como se espera
+        # convert_json_to_srt(json_output_path, video_name) 
+    except Exception as e:
+        print(f"Error al guardar el archivo JSON: {e}")
+
+    end_time = time.time()
+    print(f"Proceso de OCR con LightOnOCR finalizado en {end_time - start_time:.2f} segundos.")
 
 def run_ocr_on_video_folder(video_folder_path):
     """Ejecuta googleDocsOCR.exe en la carpeta del video procesado."""
