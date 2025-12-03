@@ -1,3 +1,15 @@
+def hms_to_seconds(hms_string):
+    """Convierte un string de tiempo HH:MM:SS a segundos."""
+    try:
+        parts = hms_string.split(':')
+        h = int(parts[0])
+        m = int(parts[1])
+        s = int(parts[2])
+        return h * 3600 + m * 60 + s
+    except (ValueError, IndexError):
+        print(f"Formato de tiempo no válido: {hms_string}. Se usará 0.")
+        return 0
+
 def seconds_to_hmsms(seconds):
     """Convierte segundos a un string HH_MM_SS_MSS."""
     if not isinstance(seconds, (int, float)):
