@@ -8,7 +8,7 @@ SAMPLE_RATE  = 16000
 YOLO_MODEL   = "model_nano.pt"
 PROCESSING_FPS = 5
 BATCH_SIZE = 16
-DISABLE_VAD = False
+DISABLE_VAD = True
 
 # Selector de motor VAD: 'silero' o 'ten_vad'
 VAD_ENGINE = 'ten_vad'
