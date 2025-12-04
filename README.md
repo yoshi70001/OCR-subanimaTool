@@ -7,7 +7,7 @@ Este proyecto es una herramienta de procesamiento de video que genera subtítulo
 - **Detección de Texto con YOLO:** Utiliza un modelo YOLO para detectar texto en los fotogramas del video.
 - **Múltiples Motores de OCR:** Soporta varios motores de OCR, incluyendo:
     - Google Gemini
-    - Ollama
+    - Ollama (Usar modelos con soporte multimodal - recomendable Qwen 3 vl)
     - Google Docs OCR (a través de una herramienta externa)
     - LightOnOCR
 - **Detección de Actividad de Voz (VAD):** Utiliza TenVad o Silero VAD para procesar solo los segmentos del video que contienen voz, mejorando la eficiencia.
@@ -26,8 +26,8 @@ Este proyecto es una herramienta de procesamiento de video que genera subtítulo
 
 1.  **Clona el repositorio:**
     ```bash
-    git clone <URL-DEL-REPOSITORIO>
-    cd <NOMBRE-DEL-REPOSITORIO>
+    git clone https://github.com/yoshi70001/OCR-subanimaTool.git
+    cd OCR-subanimaTool
     ```
 
 2.  **Instala ffmpeg:**
@@ -91,3 +91,8 @@ Luego, abre tu navegador y ve a la dirección URL que se muestra en la consola (
 
 - **`silero`**: Utiliza el modelo Silero VAD.
 - **`ten_vad`**: Utiliza la implementación de TenVad.
+
+## Orígenes
+
+- **Modelo YOLO:** Los modelos `model_large.pt` y `model_nano.pt` provienen de una carpeta privada de OneDrive [Modelos](https://1drv.ms/f/c/42674102ec3bb3c9/IgBLVPlo8pbMS4ePm8xzy1NNAUEGqqu6dJOPKUPH8sY5ovU?e=eMPxbJ ).
+- **googleDocsOCR:** El motor de OCR `googleDocsOCR` se basa en el proyecto de código abierto [yoshi70001/ocr_google](https://github.com/yoshi70001/ocr_google).
